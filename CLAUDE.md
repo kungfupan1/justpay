@@ -6,69 +6,81 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 多应用授权管理系统 (JustPay)，支持多个 App 共享一套授权管理后台。支持在线支付激活和离线注册码激活，使用 Ed25519 非对称签名。
 
-## 项目结构
-
-```
-JustPay/
-├── backend/                  # FastAPI + SQLite 单服务
-│   ├── main.py               # 入口: uvicorn main:app --reload --port 8000
-│   ├── database.py           # SQLite 初始化 + 连接管理
-│   ├── auth.py               # JWT 认证 (PyJWT)
-│   ├── routers/
-│   │   ├── public.py         # 公开API (/api/*, /pay/*)
-│   │   └── admin.py          # 管理API (/admin/*)
-│   ├── crypto/               # Ed25519 签名/验签/机器码
-│   ├── data/                 # SQLite 数据库文件 (license.db)
-│   ├── scripts/              # 工具脚本
-│   └── .env                  # 环境变量
-└── adminweb/                 # Vue 3 管理后台前端
-    └── src/
-        ├── views/            # 页面 (Login, Dashboard, Apps, Plans, Orders, Channels, Keygen, Config)
-        ├── router/           # Vue Router
-        ├── stores/           # Pinia 状态
-        └── utils/            # Axios 封装
-```
-
 ## 构建与开发命令
 
-### 后端 (一条命令启动)
+### 后端
 ```bash
 cd backend
 pip install -r requirements.txt
-cp .env.example .env
-python scripts/generate_keys.py            # 生成 Ed25519 密钥对
+cp .env.example .env                                    # ADMIN_JWT_SECRET, BASE_URL
+python scripts/generate_keys.py                         # 生成 Ed25519 密钥对，手动填入 system_config 表
 python scripts/reset_admin_password.py admin <password>
-uvicorn main:app --reload --port 8000      # 启动全部 API + 自动建库建表
+uvicorn main:app --reload --port 8000                   # 启动 API + 自动建库建表
 ```
 
 ### 前端
 ```bash
 cd adminweb
 npm install
-npm run dev       # :3000 (Vite 代理到 :8000)
+npm run dev       # :3000 (Vite 代理 /admin /api /pay → :8000)
 npm run build     # 生产构建
 ```
 
-## 关键架构决策
+### Docker
+```bash
+docker-compose up --build    # backend:8000 + adminweb:80 (nginx)
+```
 
-- **单服务**: FastAPI + SQLite，`uvicorn main:app --reload --port 8000` 一条命令搞定
-- **SQLite**: 零配置，数据文件 `data/license.db`，首次启动自动建表
-- **JWT 认证**: PyJWT + HS256，Bearer token in Authorization header
-- **Ed25519 签名**: 注册码 = REC- + Base64(版本1B + 方案ID1B + CPU哈希8B + 时间戳4B + Ed25519签名64B) = 78字节
-- **API 响应**: 公开API `{success, data, message}`，管理API `{code, data, message}`
-- **反硬编码**: 所有价格、密钥、配置从数据库 system_config 表读取
+## 架构
 
-## 数据库核心表 (SQLite, 自动创建)
+### 后端 (backend/)
 
-- `apps` - 应用表 (app_code 区分不同应用)
-- `payment_channels` - 支付渠道 (config JSON 存密钥)
-- `license_plans` - 授权方案 (关联 app_id)
-- `orders` - 订单 (source: payment/keygen)
-- `licenses` - 激活码
-- `admins` - 管理员
-- `system_config` - 系统配置 (含 Ed25519 密钥对)
+单 FastAPI 服务，SQLite 零配置存储。
+
+```
+backend/
+├── main.py              # 入口: load .env → init_db → mount routers
+├── database.py          # SQLite 建表 + get_db() 上下文管理器 (WAL mode, sqlite3.Row)
+├── auth.py              # JWT (PyJWT HS256) 生成 + get_current_admin 依赖
+├── routers/
+│   ├── public.py        # 客户端 API — /api/plans, /api/order/*, /api/license/verify, /pay/notify
+│   └── admin.py         # 管理 API — /admin/apps, plans, orders, channels, config, keygen + /admin/login
+├── crypto/              # 当前使用的 Ed25519 模块 (被 routers 直接 import)
+├── shared/              # 旧版模块 (PyMySQL DB), 仍被 scripts/generate_keys.py 引用
+├── scripts/             # generate_keys.py, reset_admin_password.py
+├── data/license.db      # SQLite 数据文件 (自动创建)
+└── .env
+```
+
+**路由结构:**
+- `public_router` (无鉴权): `/api/*` 面向客户端, `/pay/*` 支付回调
+- `auth_router` (无鉴权): `/admin/login`, `/admin/profile`
+- `admin_router` (需 JWT): `/admin/apps|plans|orders|channels|config|keygen/*`
+
+### 前端 (adminweb/)
+
+Vue 3 SPA，Element Plus UI，Axios 封装 (自动 Bearer token + 401 跳转)。
+
+路由: `/login` → `/dashboard|apps|plans|orders|channels|keygen|config`
+
+### 关键约定
+
+- **API 响应格式**: 公开 API `{success, data, error}`, 管理 API `{code, data, message}`
+- **注册码格式**: `REC-` + URL-safe Base64(版本1B + 方案ID1B + CPU哈希8B + 到期时间戳4B + Ed25519签名64B) = 78字节
+- **机器码**: 16字符十六进制，显示格式 `XXXX-XXXX-XXXX-XXXX`，存储为去横线大写
+- **密码**: werkzeug security (generate/check password_hash)，admin 首次登录时自动设置密码
+- **所有价格、密钥、配置**从 `system_config` 表读取，不在代码中硬编码
+- **支付回调**: `/pay/notify` (微信) 和 `/pay/notify/alipay` 目前是 stub (TODO)
+
+### Crypto 模块说明
+
+`backend/crypto/` 和 `backend/shared/crypto/` 内容重复。`routers/` 使用 `crypto/`，`scripts/` 使用 `shared.crypto/`。修改签名逻辑时需同步两处。
+
+### 数据库核心表 (SQLite, database.py 自动创建)
+
+`apps` (app_code 区分应用), `payment_channels` (config JSON), `license_plans` (关联 app_id), `orders` (source: payment/keygen), `licenses`, `admins`, `system_config` (含 Ed25519 密钥对)
 
 ## 技术栈
 
-- **后端**: Python 3 + FastAPI + Uvicorn + SQLite + cryptography + PyJWT
+- **后端**: Python 3 + FastAPI + Uvicorn + SQLite (内置 sqlite3) + cryptography + PyJWT + werkzeug
 - **前端**: Vue 3 + TypeScript + Vite + Element Plus + Vue Router + Pinia + Axios

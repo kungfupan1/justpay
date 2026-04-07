@@ -288,22 +288,19 @@ class ChannelCreateReq(BaseModel):
     is_active: bool = True
 
 
-def _fill_notify_url(config: dict, channel_type: str):
-    """如果 notify_url 为空，根据 BASE_URL 和渠道类型自动填充"""
+def _fill_notify_url(config: dict, channel_code: str):
+    """如果 notify_url 为空，根据 BASE_URL 和渠道编码自动填充"""
     if config.get("notify_url"):
         return
     base = os.getenv("BASE_URL", "").rstrip("/")
     if not base:
         return
-    if channel_type == "alipay":
-        config["notify_url"] = f"{base}/pay/notify/alipay"
-    else:
-        config["notify_url"] = f"{base}/pay/notify"
+    config["notify_url"] = f"{base}/pay/notify/{channel_code}"
 
 
 @router.post("/channels")
 def create_channel(req: ChannelCreateReq):
-    _fill_notify_url(req.config, req.channel_type)
+    _fill_notify_url(req.config, req.channel_code)
     with get_db() as conn:
         conn.execute(
             "INSERT INTO payment_channels (channel_code,channel_name,channel_type,config,is_active) VALUES (?,?,?,?,?)",
@@ -330,12 +327,12 @@ def update_channel(channel_id: int, req: ChannelUpdateReq):
             fields.append(f"{k}=?"); vals.append(v)
     if req.config is not None:
         # 兜底补 notify_url
-        ch_type = req.channel_type
-        if not ch_type:
+        ch_code = req.channel_code
+        if not ch_code:
             with get_db() as conn:
-                row = conn.execute("SELECT channel_type FROM payment_channels WHERE id=?", (channel_id,)).fetchone()
-                ch_type = row["channel_type"] if row else ""
-        _fill_notify_url(req.config, ch_type)
+                row = conn.execute("SELECT channel_code FROM payment_channels WHERE id=?", (channel_id,)).fetchone()
+                ch_code = row["channel_code"] if row else ""
+        _fill_notify_url(req.config, ch_code)
         fields.append("config=?"); vals.append(json.dumps(req.config))
     if req.is_active is not None:
         fields.append("is_active=?"); vals.append(int(req.is_active))

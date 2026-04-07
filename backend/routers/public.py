@@ -6,7 +6,7 @@ import os
 import random
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel
 
 from database import get_db
@@ -54,11 +54,12 @@ class OrderCreateReq(BaseModel):
 
 
 @router.post("/api/order/create")
-def create_order(req: OrderCreateReq):
+def create_order(req: OrderCreateReq, request: Request):
     with get_db() as conn:
-        # 查应用
+        # 查应用（含渠道类型）
         app = conn.execute(
-            """SELECT a.id, a.payment_channel_id, pc.channel_code, pc.config AS channel_config
+            """SELECT a.id, a.payment_channel_id,
+                      pc.channel_code, pc.channel_type, pc.config AS channel_config
                FROM apps a LEFT JOIN payment_channels pc ON a.payment_channel_id=pc.id
                WHERE a.app_code=? AND a.is_active=1""",
             (req.app_code,),
@@ -86,12 +87,27 @@ def create_order(req: OrderCreateReq):
         )
         conn.commit()
 
+    # 通过 adapter 调用第三方统一下单
+    import json as _json
+    from payment import get_adapter
+
+    channel_config = _json.loads(app["channel_config"]) if app["channel_config"] else {}
+    adapter = get_adapter(app["channel_type"])
+    result = adapter.create_order(
+        config=channel_config,
+        order_no=order_no,
+        amount=plan["price"],
+        description=plan["plan_name"],
+        notify_url=channel_config.get("notify_url", ""),
+        client_ip=request.client.host,
+    )
+
     return {
         "success": True,
         "data": {
             "order_no": order_no,
             "payment_channel": app["channel_code"] or "",
-            "code_url": f"{os.getenv('BASE_URL', '')}/pay/{order_no}",  # TODO: 对接真实支付
+            "code_url": result.code_url,
             "amount": plan["price"],
         },
     }
@@ -140,13 +156,88 @@ def verify_license(req: LicenseVerifyReq):
 
 
 # ─── 支付回调 ───
+@router.post("/pay/notify/{channel_code}")
+async def payment_notify(channel_code: str, request: Request):
+    """统一支付回调入口"""
+    import json as _json
+    from payment import get_adapter
+
+    with get_db() as conn:
+        channel = conn.execute(
+            "SELECT channel_type, config FROM payment_channels WHERE channel_code=?",
+            (channel_code,),
+        ).fetchone()
+    if not channel:
+        return Response(status_code=404)
+
+    config = _json.loads(channel["config"])
+    adapter = get_adapter(channel["channel_type"])
+    body = await request.body()
+
+    # 验签
+    result = adapter.verify_notify(config, body)
+    if not result.success or not result.order_no:
+        return Response(content=adapter.build_fail_response("验签失败"),
+                        media_type="application/xml")
+
+    # 处理支付成功
+    with get_db() as conn:
+        order = conn.execute(
+            "SELECT * FROM orders WHERE order_no=?", (result.order_no,)
+        ).fetchone()
+        if not order:
+            return Response(content=adapter.build_fail_response("订单不存在"),
+                            media_type="application/xml")
+
+        # 幂等：已处理过的直接返回成功
+        if order["status"] == "paid":
+            return Response(content=adapter.build_success_response(),
+                            media_type="application/xml")
+
+        # 查方案信息（生成注册码需要 duration_days）
+        plan = conn.execute(
+            "SELECT duration_days FROM license_plans WHERE id=?", (order["plan_id"],)
+        ).fetchone()
+
+        # 生成注册码（复用 LicenseSigner，逻辑同 keygen）
+        key_row = conn.execute(
+            "SELECT config_value FROM system_config WHERE config_key='license_private_key'"
+        ).fetchone()
+
+        license_code = LicenseSigner.sign(
+            machine_code=order["cpu_id"],
+            plan_id=order["plan_id"],
+            duration_days=plan["duration_days"],
+            private_key_b64=key_row["config_value"],
+        )
+        expire_date = (datetime.now() + timedelta(days=plan["duration_days"])).strftime("%Y-%m-%d")
+
+        # 更新订单
+        conn.execute(
+            """UPDATE orders SET status='paid', license_code=?, expire_date=?,
+               paid_at=datetime('now','localtime'), transaction_id=?
+               WHERE id=?""",
+            (license_code, expire_date, result.transaction_id, order["id"]),
+        )
+        # 写入 licenses 表
+        conn.execute(
+            """INSERT INTO licenses (app_id, license_code, cpu_id, plan_id, expire_date, source)
+               VALUES (?,?,?,?,?,'payment')""",
+            (order["app_id"], license_code, order["cpu_id"],
+             order["plan_id"], expire_date),
+        )
+        conn.commit()
+
+    return Response(content=adapter.build_success_response(),
+                    media_type="application/xml")
+
+
+# 兼容旧 notify URL（数据库中已有配置指向这些路径）
 @router.post("/pay/notify")
-async def wechat_notify():
-    # TODO: 对接微信支付回调验签
-    return "<xml><return_code><![CDATA[SUCCESS]]></return_code></xml>"
+async def wechat_notify_compat(request: Request):
+    return await payment_notify("wechat", request)
 
 
 @router.post("/pay/notify/alipay")
-async def alipay_notify():
-    # TODO: 对接支付宝回调验签
-    return "success"
+async def alipay_notify_compat(request: Request):
+    return await payment_notify("alipay", request)
