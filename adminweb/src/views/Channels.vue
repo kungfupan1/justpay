@@ -56,19 +56,18 @@
           </el-select>
         </el-form-item>
 
-        <!-- 配置说明（可展开/收起） -->
         <el-form-item label="">
           <el-collapse>
             <el-collapse-item title="配置说明 & JSON 模板" name="help">
               <div v-if="form.channel_type === 'wechat_pay'" class="config-help">
-                <p><b>微信 Native 支付（API v3）所需字段：</b></p>
+                <p><b>微信 Native 支付（API v3 直连）所需字段：</b></p>
                 <el-table :data="wechatFields" size="small" border style="margin-bottom: 12px">
-                  <el-table-column prop="field" label="字段" width="130" />
+                  <el-table-column prop="field" label="字段" width="170" />
                   <el-table-column prop="desc" label="说明" />
-                  <el-table-column prop="where" label="从哪获取" width="200" />
+                  <el-table-column prop="where" label="从哪获取" width="160" />
                 </el-table>
                 <p style="color: #e6a23c; font-size: 12px">
-                  获取步骤：登录 pay.weixin.qq.com → API安全 → 申请API证书 → 下载证书文件包
+                  获取步骤：登录 pay.weixin.qq.com → 账户中心 → API安全
                 </p>
                 <el-button size="small" @click="fillWechatTemplate">填入模板</el-button>
               </div>
@@ -90,7 +89,7 @@
           <el-input
             v-model="form.config"
             type="textarea"
-            :rows="8"
+            :rows="12"
             placeholder="点击上方「填入模板」自动填充"
             style="font-family: monospace"
           />
@@ -135,18 +134,19 @@ const rules = {
   channel_type: [{ required: true, message: '请选择渠道类型', trigger: 'change' }],
 }
 
-// 微信支付字段说明
+// ⚠️ V3 升级：更新微信支付字段说明
 const wechatFields = [
-  { field: 'mch_id', desc: '微信支付商户号', where: '商户平台首页可见' },
-  { field: 'app_id', desc: '公众号/小程序 APPID（Native 可不填）', where: '微信公众号/小程序后台' },
-  { field: 'api_v2_key', desc: 'APIv2 密钥（32位）', where: '商户平台 → API安全 → 设置API密钥' },
+  { field: 'appid', desc: '应用/小程序 APPID', where: '微信开放平台' },
+  { field: 'mchid', desc: '微信支付商户号(10位)', where: '商户平台首页' },
+  { field: 'mch_serial_no', desc: '商户API证书序列号(40位)', where: '商户平台 → API安全 → API证书' },
+  { field: 'mch_private_key', desc: '商户API私钥(含BEGIN头尾)', where: '下载的 apiclient_key.pem 内容' },
   { field: 'api_v3_key', desc: 'APIv3 密钥（32位）', where: '商户平台 → API安全 → 设置APIv3密钥' },
-  { field: 'serial_no', desc: '商户API证书序列号', where: '商户平台 → API安全 → 管理证书' },
-  { field: 'private_key', desc: '商户API证书私钥', where: '下载证书文件包中 apiclient_key.pem 内容' },
-  { field: 'notify_url', desc: '回调地址（默认自动配置，无需填写，除非使用自定义回调）', where: '由系统根据 BASE_URL 自动生成' },
+  { field: 'wechatpay_public_key_id', desc: '微信公钥ID (PUB_KEY_ID_开头)', where: '商户平台 → API安全 → 微信支付公钥' },
+  { field: 'wechatpay_public_key', desc: '微信支付公钥(含BEGIN头尾)', where: '同上处下载' },
+  { field: 'notify_url', desc: '回调地址（留空即可）', where: '系统自动生成' },
 ]
 
-// 支付宝字段说明
+// 支付宝字段说明保持不变
 const alipayFields = [
   { field: 'app_id', desc: '支付宝应用 APPID', where: 'open.alipay.com 应用列表' },
   { field: 'private_key', desc: '应用私钥（RSA2）', where: '密钥工具生成' },
@@ -163,7 +163,8 @@ function maskConfig(config: any) {
   if (!config) return ''
   const obj = typeof config === 'string' ? JSON.parse(config) : config
   const masked = { ...obj }
-  for (const key of ['private_key', 'api_v2_key', 'api_v3_key', 'alipay_public_key']) {
+  // ⚠️ V3 升级：增加了 mch_private_key, api_v3_key, wechatpay_public_key 的安全脱敏过滤
+  for (const key of ['private_key', 'mch_private_key', 'api_v2_key', 'api_v3_key', 'alipay_public_key', 'wechatpay_public_key']) {
     if (masked[key] && masked[key].length > 8) {
       masked[key] = masked[key].substring(0, 4) + '***' + masked[key].substring(masked[key].length - 4)
     }
@@ -172,21 +173,22 @@ function maskConfig(config: any) {
 }
 
 function fillTemplate() {
-  // 切换渠道类型时自动填入空模板
   if (!isEdit.value && !form.config) {
     if (form.channel_type === 'wechat_pay') fillWechatTemplate()
     else if (form.channel_type === 'alipay') fillAlipayTemplate()
   }
 }
 
+// ⚠️ V3 升级：点击时生成全新的 V3 直连商户 JSON 模板
 function fillWechatTemplate() {
   form.config = JSON.stringify({
-    mch_id: '',
-    app_id: '',
-    api_v2_key: '',
+    appid: '',
+    mchid: '',
+    mch_serial_no: '',
+    mch_private_key: '',
     api_v3_key: '',
-    serial_no: '',
-    private_key: '',
+    wechatpay_public_key_id: '',
+    wechatpay_public_key: '',
     notify_url: '',
   }, null, 2)
 }
@@ -237,10 +239,10 @@ async function handleSave() {
     try {
       configObj = JSON.parse(form.config)
     } catch {
-      // 可能是 private_key 等字段含原始换行导致 JSON 断裂，自动修复 PEM 换行
+      // ⚠️ V3 升级：自动修复含有多行文本的 mch_private_key 和 wechatpay_public_key 换行符
       try {
         const fixed = form.config.replace(
-          /"(private_key|alipay_public_key)"\s*:\s*"([\s\S]*?)"\s*([,}])/g,
+          /"(private_key|mch_private_key|alipay_public_key|wechatpay_public_key)"\s*:\s*"([\s\S]*?)"\s*([,}])/g,
           (_, key, val, suffix) => `"${key}": "${val.replace(/\r?\n/g, '\\n')}"${suffix}`
         )
         configObj = JSON.parse(fixed)

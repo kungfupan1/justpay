@@ -232,6 +232,7 @@ def delete_plan(plan_id: int):
 def list_orders(
     page: int = 1, page_size: int = 20,
     app_id: Optional[int] = None, status: Optional[str] = None, order_no: Optional[str] = None,
+    source: Optional[str] = "payment",
 ):
     conds, params = [], []
     if app_id is not None:
@@ -240,6 +241,8 @@ def list_orders(
         conds.append("o.status=?"); params.append(status)
     if order_no:
         conds.append("o.order_no LIKE ?"); params.append(f"%{order_no}%")
+    if source:
+        conds.append("o.source=?"); params.append(source)
 
     where = ("WHERE " + " AND ".join(conds)) if conds else ""
     offset = (page - 1) * page_size
@@ -247,8 +250,11 @@ def list_orders(
     with get_db() as conn:
         total = conn.execute(f"SELECT COUNT(*) c FROM orders o {where}", params).fetchone()["c"]
         rows = conn.execute(
-            f"""SELECT o.*, a.app_name, lp.plan_name
-                FROM orders o LEFT JOIN apps a ON o.app_id=a.id LEFT JOIN license_plans lp ON o.plan_id=lp.id
+            f"""SELECT o.*, a.app_name, lp.plan_name, pc.channel_name
+                FROM orders o
+                LEFT JOIN apps a ON o.app_id=a.id
+                LEFT JOIN license_plans lp ON o.plan_id=lp.id
+                LEFT JOIN payment_channels pc ON o.payment_channel=pc.channel_code
                 {where} ORDER BY o.id DESC LIMIT ? OFFSET ?""",
             params + [page_size, offset],
         ).fetchall()
@@ -260,8 +266,11 @@ def list_orders(
 def get_order(order_id: int):
     with get_db() as conn:
         row = conn.execute(
-            """SELECT o.*, a.app_name, lp.plan_name
-               FROM orders o LEFT JOIN apps a ON o.app_id=a.id LEFT JOIN license_plans lp ON o.plan_id=lp.id
+            """SELECT o.*, a.app_name, lp.plan_name, pc.channel_name
+               FROM orders o
+               LEFT JOIN apps a ON o.app_id=a.id
+               LEFT JOIN license_plans lp ON o.plan_id=lp.id
+               LEFT JOIN payment_channels pc ON o.payment_channel=pc.channel_code
                WHERE o.id=?""",
             (order_id,),
         ).fetchone()
@@ -270,6 +279,53 @@ def get_order(order_id: int):
     return {"code": 200, "data": dict(row)}
 
 
+@router.post("/orders/{order_id}/close")
+def close_order(order_id: int):
+    """
+    后台手动关闭待支付订单
+    同步调用微信 V3 的关闭订单接口，释放二维码状态
+    """
+    from payment import get_adapter
+
+    with get_db() as conn:
+        order = conn.execute(
+            """SELECT o.*, pc.channel_type, pc.config AS channel_config
+               FROM orders o 
+               LEFT JOIN payment_channels pc ON o.payment_channel = pc.channel_code
+               WHERE o.id=?""",
+            (order_id,),
+        ).fetchone()
+
+        if not order:
+            raise HTTPException(404, "订单不存在")
+
+        if order["status"] != "pending":
+            raise HTTPException(400, f"只能关闭待支付的订单，当前状态: {order['status']}")
+
+        if not order["channel_config"]:
+            raise HTTPException(400, "支付渠道配置异常")
+
+        try:
+            config = json.loads(order["channel_config"])
+            adapter = get_adapter(order["channel_type"])
+
+            # 1. 尝试调用第三方（如微信V3）关闭订单接口
+            try:
+                adapter.close_order(config, order["order_no"])
+            except Exception as e:
+                # 微信端可能订单已经自然过期或者还未扫码，这里只记录警告，不阻断本地数据库状态变更
+                print(f"[Admin] 第三方关闭订单提示: {e}")
+
+            # 2. 更新本地数据库订单状态为已关闭
+            conn.execute(
+                "UPDATE orders SET status='closed', updated_at=datetime('now','localtime') WHERE id=? AND status='pending'",
+                (order_id,)
+            )
+            conn.commit()
+        except Exception as e:
+            raise HTTPException(500, f"关闭订单失败: {str(e)}")
+
+    return {"code": 200, "message": "订单已成功关闭"}
 # ═══════════════════════════════════════
 # 支付渠道管理
 # ═══════════════════════════════════════
@@ -439,14 +495,28 @@ def generate_license(req: KeygenReq):
             raise HTTPException(500, "私钥未配置，请先生成密钥对")
 
         # Ed25519 签名生成注册码
+        duration_days = plan["duration_days"]
+
+        # 叠加已有授权：同一机器码+同一应用，取最晚到期日再叠加
+        existing = conn.execute(
+            "SELECT expire_date FROM licenses WHERE cpu_id=? AND app_id=? AND is_revoked=0 ORDER BY expire_date DESC LIMIT 1",
+            (raw_machine_code, plan["app_id"]),
+        ).fetchone()
+        if existing and existing["expire_date"]:
+            existing_date = datetime.strptime(existing["expire_date"], "%Y-%m-%d")
+            base_date = max(existing_date, datetime.now())
+        else:
+            base_date = datetime.now()
+        expire_date = (base_date + timedelta(days=duration_days)).strftime("%Y-%m-%d")
+
+        # 签名用叠加后的总天数
+        total_days = (base_date + timedelta(days=duration_days) - datetime.now()).days
         license_code = LicenseSigner.sign(
             machine_code=raw_machine_code,
             plan_id=req.plan_id,
-            duration_days=plan["duration_days"],
+            duration_days=total_days,
             private_key_b64=key_row["config_value"],
         )
-
-        expire_date = (datetime.now() + timedelta(days=plan["duration_days"])).strftime("%Y-%m-%d")
         order_no = f"KG-{datetime.now().strftime('%Y%m%d%H%M%S')}-{raw_machine_code[:8]}"
 
         conn.execute(

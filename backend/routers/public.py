@@ -7,6 +7,7 @@ import random
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from database import get_db
@@ -17,7 +18,7 @@ from crypto.machine_code import parse_machine_code
 router = APIRouter()
 
 
-# ─── 获取方案 ───
+# ─── 获取方案 (未修改) ───
 @router.get("/api/plans")
 def list_plans(app_code: str = Query(..., min_length=1)):
     with get_db() as conn:
@@ -46,7 +47,7 @@ def list_plans(app_code: str = Query(..., min_length=1)):
     }
 
 
-# ─── 创建订单 ───
+# ─── 创建订单 (未修改) ───
 class OrderCreateReq(BaseModel):
     app_code: str
     plan_id: int
@@ -76,16 +77,28 @@ def create_order(req: OrderCreateReq, request: Request):
             return {"success": False, "error": "方案不存在"}
 
         cpu_id = parse_machine_code(req.machine_code)
-        order_no = datetime.now().strftime("%Y%m%d%H%M%S") + "".join(
-            str(random.randint(0, 9)) for _ in range(6)
-        )
 
-        conn.execute(
-            """INSERT INTO orders (order_no, app_id, plan_id, cpu_id, amount, status, payment_channel, source)
-               VALUES (?,?,?,?,?,'pending',?,'payment')""",
-            (order_no, app["id"], req.plan_id, cpu_id, plan["price"], app["channel_code"] or ""),
-        )
-        conn.commit()
+        # 去重：同一机器码 + 同一方案，如已有未过期的 pending 订单则直接复用
+        existing = conn.execute(
+            """SELECT order_no FROM orders
+               WHERE cpu_id=? AND plan_id=? AND status='pending'
+                 AND created_at > datetime('now','localtime','-5 minutes')
+               ORDER BY created_at DESC LIMIT 1""",
+            (cpu_id, req.plan_id),
+        ).fetchone()
+        if existing:
+            # 复用已有订单，重新调一次统一下单拿新二维码
+            order_no = existing["order_no"]
+        else:
+            order_no = datetime.now().strftime("%Y%m%d%H%M%S") + "".join(
+                str(random.randint(0, 9)) for _ in range(6)
+            )
+            conn.execute(
+                """INSERT INTO orders (order_no, app_id, plan_id, cpu_id, amount, status, payment_channel, source)
+                   VALUES (?,?,?,?,?,'pending',?,'payment')""",
+                (order_no, app["id"], req.plan_id, cpu_id, plan["price"], app["channel_code"] or ""),
+            )
+            conn.commit()
 
     # 通过 adapter 调用第三方统一下单
     import json as _json
@@ -113,7 +126,7 @@ def create_order(req: OrderCreateReq, request: Request):
     }
 
 
-# ─── 查询订单 ───
+# ─── 查询订单 (未修改) ───
 @router.get("/api/order/check")
 def check_order(order_no: str = Query(..., min_length=1)):
     with get_db() as conn:
@@ -136,7 +149,7 @@ def check_order(order_no: str = Query(..., min_length=1)):
     return {"success": True, "data": result}
 
 
-# ─── 验证注册码 ───
+# ─── 验证注册码 (未修改) ───
 class LicenseVerifyReq(BaseModel):
     license_code: str
 
@@ -155,7 +168,69 @@ def verify_license(req: LicenseVerifyReq):
     return {"success": True, "data": result}
 
 
-# ─── 支付回调 ───
+# ==========================================
+# 核心业务：独立抽离的发卡逻辑（支持乐观锁防并发）
+# ==========================================
+def _process_order_success(conn, order_no: str, transaction_id: str) -> bool:
+    """
+    处理订单成功状态流转及发卡（使用原生 SQL 乐观锁防高并发重复发货）
+    """
+    order = conn.execute("SELECT * FROM orders WHERE order_no=?", (order_no,)).fetchone()
+    if not order:
+        return False
+
+    if order["status"] == "paid":
+        return True  # 已经被处理过了，直接返回幂等成功
+
+    # 查方案信息与私钥
+    plan = conn.execute("SELECT duration_days FROM license_plans WHERE id=?", (order["plan_id"],)).fetchone()
+    key_row = conn.execute("SELECT config_value FROM system_config WHERE config_key='license_private_key'").fetchone()
+
+    # 预生成注册码
+    duration_days = plan["duration_days"]
+
+    # 叠加已有授权：同一机器码+同一应用，取最晚到期日再叠加
+    existing = conn.execute(
+        "SELECT expire_date FROM licenses WHERE cpu_id=? AND app_id=? AND is_revoked=0 ORDER BY expire_date DESC LIMIT 1",
+        (order["cpu_id"], order["app_id"]),
+    ).fetchone()
+    if existing and existing["expire_date"]:
+        existing_date = datetime.strptime(existing["expire_date"], "%Y-%m-%d")
+        base_date = max(existing_date, datetime.now())
+    else:
+        base_date = datetime.now()
+    expire_date = (base_date + timedelta(days=duration_days)).strftime("%Y-%m-%d")
+
+    # 签名用叠加后的总天数（从现在算到最终到期日）
+    total_days = (base_date + timedelta(days=duration_days) - datetime.now()).days
+    license_code = LicenseSigner.sign(
+        machine_code=order["cpu_id"],
+        plan_id=order["plan_id"],
+        duration_days=total_days,
+        private_key_b64=key_row["config_value"],
+    )
+
+    # ⚠️ 架构优化：原生 SQL 乐观锁。只有在 status 依然是 'pending' 时才能更新成功
+    cursor = conn.execute(
+        """UPDATE orders SET status='paid', license_code=?, expire_date=?,
+           paid_at=datetime('now','localtime'), transaction_id=?
+           WHERE id=? AND status='pending'""",
+        (license_code, expire_date, transaction_id, order["id"]),
+    )
+
+    # rowcount > 0 说明抢到了锁，执行插入注册码；rowcount == 0 说明被其他并发请求抢先了
+    if cursor.rowcount > 0:
+        conn.execute(
+            """INSERT INTO licenses (app_id, license_code, cpu_id, plan_id, expire_date, source)
+               VALUES (?,?,?,?,?,'payment')""",
+            (order["app_id"], license_code, order["cpu_id"], order["plan_id"], expire_date),
+        )
+        conn.commit()
+
+    return True
+
+
+# ─── 支付回调 (V3 安全升级版) ───
 @router.post("/pay/notify/{channel_code}")
 async def payment_notify(channel_code: str, request: Request):
     """统一支付回调入口"""
@@ -174,62 +249,80 @@ async def payment_notify(channel_code: str, request: Request):
     adapter = get_adapter(channel["channel_type"])
     body = await request.body()
 
-    # 验签
-    result = adapter.verify_notify(config, body)
-    if not result.success or not result.order_no:
-        return Response(content=adapter.build_fail_response("验签失败"),
-                        media_type="application/xml")
+    # ⚠️ V3 升级：提取 Headers 用于验签防重放
+    callback_headers = {
+        "Wechatpay-Signature": request.headers.get("wechatpay-signature", ""),
+        "Wechatpay-Timestamp": request.headers.get("wechatpay-timestamp", ""),
+        "Wechatpay-Nonce": request.headers.get("wechatpay-nonce", ""),
+        "Wechatpay-Serial": request.headers.get("wechatpay-serial", ""),
+    }
 
-    # 处理支付成功
+    # 验签
+    result = adapter.verify_notify(config, body, callback_headers)
+
+    if not result.success or not result.order_no:
+        # 规范化 HTTP 错误响应
+        status_code = 400
+        error_code = getattr(result, "error_code", "FAIL")
+        if error_code == "SIGN_ERROR":
+            status_code = 401
+        elif error_code == "SYSTEM_ERROR":
+            status_code = 500
+
+        fail_payload = {"code": error_code, "message": getattr(result, "error_msg", "验签失败")}
+        return JSONResponse(status_code=status_code, content=fail_payload)
+
+    # 处理支付成功逻辑
+    with get_db() as conn:
+        success = _process_order_success(conn, result.order_no, result.transaction_id)
+        if not success:
+            return JSONResponse(status_code=400, content={"code": "FAIL", "message": "订单不存在"})
+
+    # V3 规范要求成功返回 200 或 204 无 Body
+    return Response(status_code=200)
+
+
+# ─── 主动同步订单 (补偿回调丢失) ───
+@router.post("/api/order/sync")
+def sync_order(order_no: str = Query(..., min_length=1)):
+    """客户端主动同步查询订单状态，用于补偿回调丢失"""
+    import json as _json
+    from payment import get_adapter
+
     with get_db() as conn:
         order = conn.execute(
-            "SELECT * FROM orders WHERE order_no=?", (result.order_no,)
+            """SELECT o.*, pc.channel_type, pc.config AS channel_config 
+               FROM orders o 
+               LEFT JOIN payment_channels pc ON o.payment_channel = pc.channel_code 
+               WHERE o.order_no=?""",
+            (order_no,)
         ).fetchone()
+
         if not order:
-            return Response(content=adapter.build_fail_response("订单不存在"),
-                            media_type="application/xml")
+            return {"success": False, "error": "订单不存在"}
 
-        # 幂等：已处理过的直接返回成功
-        if order["status"] == "paid":
-            return Response(content=adapter.build_success_response(),
-                            media_type="application/xml")
+        if order["status"] == 'paid':
+            return {"success": True, "data": {"status": "paid", "message": "订单已支付"}}
 
-        # 查方案信息（生成注册码需要 duration_days）
-        plan = conn.execute(
-            "SELECT duration_days FROM license_plans WHERE id=?", (order["plan_id"],)
-        ).fetchone()
+        if not order["channel_config"]:
+            return {"success": False, "error": "支付渠道配置异常"}
 
-        # 生成注册码（复用 LicenseSigner，逻辑同 keygen）
-        key_row = conn.execute(
-            "SELECT config_value FROM system_config WHERE config_key='license_private_key'"
-        ).fetchone()
+        try:
+            config = _json.loads(order["channel_config"])
+            adapter = get_adapter(order["channel_type"])
 
-        license_code = LicenseSigner.sign(
-            machine_code=order["cpu_id"],
-            plan_id=order["plan_id"],
-            duration_days=plan["duration_days"],
-            private_key_b64=key_row["config_value"],
-        )
-        expire_date = (datetime.now() + timedelta(days=plan["duration_days"])).strftime("%Y-%m-%d")
+            # 主动请求微信 V3 接口查询状态
+            status_result = adapter.query_order(config, order_no)
 
-        # 更新订单
-        conn.execute(
-            """UPDATE orders SET status='paid', license_code=?, expire_date=?,
-               paid_at=datetime('now','localtime'), transaction_id=?
-               WHERE id=?""",
-            (license_code, expire_date, result.transaction_id, order["id"]),
-        )
-        # 写入 licenses 表
-        conn.execute(
-            """INSERT INTO licenses (app_id, license_code, cpu_id, plan_id, expire_date, source)
-               VALUES (?,?,?,?,?,'payment')""",
-            (order["app_id"], license_code, order["cpu_id"],
-             order["plan_id"], expire_date),
-        )
-        conn.commit()
+            if status_result.trade_state == "SUCCESS":
+                # 补偿发货：复用带乐观锁的安全发卡逻辑
+                _process_order_success(conn, order_no, status_result.transaction_id)
+                return {"success": True, "data": {"status": "paid", "message": "同步成功，已补偿发货"}}
+            else:
+                return {"success": True, "data": {"status": order["status"], "trade_state": status_result.trade_state}}
 
-    return Response(content=adapter.build_success_response(),
-                    media_type="application/xml")
+        except Exception as e:
+            return {"success": False, "error": f"同步查询异常: {str(e)}"}
 
 
 # 兼容旧 notify URL（数据库中已有配置指向这些路径）

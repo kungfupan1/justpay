@@ -101,9 +101,10 @@ CREATE TABLE IF NOT EXISTS system_config (
 );
 """
 
+# ⚠️ 核心修改点：把 V2 的配置项彻底替换为 V3 的全套配置项
 INIT_DATA_SQL = """
 INSERT OR IGNORE INTO payment_channels (channel_code, channel_name, channel_type, config) VALUES
-('wechat', '微信支付', 'wechat_pay', '{"mch_id": "", "api_v2_key": "", "notify_url": ""}'),
+('wechat', '微信支付', 'wechat_pay', '{"appid": "", "mchid": "", "mch_serial_no": "", "mch_private_key": "", "api_v3_key": "", "wechatpay_public_key_id": "", "wechatpay_public_key": "", "notify_url": ""}'),
 ('alipay', '支付宝', 'alipay', '{"app_id": "", "private_key": "", "notify_url": ""}');
 
 INSERT OR IGNORE INTO apps (app_code, app_name, description, payment_channel_id) VALUES
@@ -124,12 +125,67 @@ INSERT OR IGNORE INTO admins (username, password_hash, role) VALUES
 """
 
 
+def _migrate(conn):
+    """增量迁移：为已有表添加新字段 + 新建表"""
+    # 1. 已有表加字段
+    for table, column, col_type in [
+        ("orders", "refund_status", "TEXT DEFAULT NULL"),
+        ("orders", "refund_no", "TEXT DEFAULT NULL"),
+        ("orders", "refund_reason", "TEXT DEFAULT NULL"),
+    ]:
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+        except sqlite3.OperationalError:
+            pass
+
+    # 2. 索引
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_order_status ON orders(status)")
+    except sqlite3.OperationalError:
+        pass
+
+    # 3. 新表：退款记录（支持多次部分退款）
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS order_refunds (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL,
+            out_refund_no TEXT UNIQUE NOT NULL,
+            refund_id TEXT,
+            refund_amount REAL NOT NULL,
+            reason TEXT,
+            status TEXT DEFAULT 'refunding',
+            created_at TEXT DEFAULT (datetime('now','localtime')),
+            updated_at TEXT DEFAULT (datetime('now','localtime'))
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_order_refunds_oid ON order_refunds(order_id)")
+
+    # 4. 迁移旧退款数据：把 orders 表中有退款记录的搬到 order_refunds
+    try:
+        old_refunds = conn.execute(
+            "SELECT id, refund_no, refund_reason FROM orders WHERE refund_no IS NOT NULL AND refund_no != ''"
+        ).fetchall()
+        for row in old_refunds:
+            exists = conn.execute(
+                "SELECT 1 FROM order_refunds WHERE order_id=?", (row["id"],)
+            ).fetchone()
+            if not exists:
+                conn.execute(
+                    """INSERT INTO order_refunds (order_id, out_refund_no, refund_amount, reason, status)
+                       VALUES (?,?,?,?,?)""",
+                    (row["id"], row["refund_no"], 0, row["refund_reason"] or "后台手动退款", "refunding"),
+                )
+    except Exception:
+        pass  # 安全忽略
+
+
 def init_db():
     """初始化数据库表结构和初始数据"""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH))
     conn.executescript(SCHEMA_SQL)
     conn.executescript(INIT_DATA_SQL)
+    _migrate(conn)
     conn.close()
     print(f"[DB] 数据库已初始化: {DB_PATH}")
 

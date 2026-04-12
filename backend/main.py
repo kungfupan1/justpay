@@ -15,10 +15,13 @@ load_dotenv(Path(__file__).parent / ".env")
 from database import init_db
 from routers.public import router as public_router
 from routers.admin import router as admin_router, auth_router
+from routers.refund import router as refund_router, notify_router as refund_notify_router
+from scheduler import start_scheduler
 
 init_db()
 
 app = FastAPI(title="JustPay API", version="1.0.0")
+start_scheduler()
 
 app.add_middleware(
     CORSMiddleware,
@@ -34,6 +37,8 @@ app.include_router(public_router)
 # 管理后台 API
 app.include_router(auth_router)   # 登录/个人信息 (无需鉴权)
 app.include_router(admin_router)  # 管理操作 (需要鉴权)
+app.include_router(refund_router) # 退款管理 (需要鉴权)
+app.include_router(refund_notify_router) # 退款回调 (微信调用，无需鉴权)
 
 
 @app.get("/")
